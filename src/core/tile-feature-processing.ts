@@ -1,33 +1,26 @@
 import bboxClip from "@turf/bbox-clip";
 import type { Feature, Polygon, Position } from "geojson";
 import type { Bbox, GeoFeature, LineFeature, TileCoord } from "./types.js";
-import { clipPolygonsToBbox } from "./clip-polygons.js";
+import { clipPolygonsToBboxIfNeeded } from "./clip-polygons.js";
 
-/**
- * MVT フィーチャを LineString 群に展開する。
- * MultiLineString は全 part を個別の LineString にする。
- */
-export function decodeLayerFeature(
-  feature: { toGeoJSON: (x: number, y: number, z: number) => GeoJSON.Feature },
-  tile: TileCoord
+function decodeLineGeometry(
+  geometry: Feature["geometry"],
+  props: Feature["properties"]
 ): LineFeature[] {
-  const geojson = feature.toGeoJSON(tile.x, tile.y, tile.z);
-  const props = geojson.properties ?? {};
-
-  if (geojson.geometry.type === "LineString") {
-    if (geojson.geometry.coordinates.length < 2) return [];
+  if (geometry.type === "LineString") {
+    if (geometry.coordinates.length < 2) return [];
     return [
       {
         type: "Feature",
         properties: props,
-        geometry: geojson.geometry,
+        geometry,
       },
     ];
   }
 
-  if (geojson.geometry.type === "MultiLineString") {
+  if (geometry.type === "MultiLineString") {
     const lines: LineFeature[] = [];
-    for (const [partIndex, part] of geojson.geometry.coordinates.entries()) {
+    for (const [partIndex, part] of geometry.coordinates.entries()) {
       if (!part || part.length < 2) continue;
       lines.push({
         type: "Feature",
@@ -51,6 +44,22 @@ type MvtFeature = {
   toGeoJSON: (x: number, y: number, z: number) => Feature;
 };
 
+function isFiniteLonLat(coord: Position): boolean {
+  return Number.isFinite(coord[0]) && Number.isFinite(coord[1]);
+}
+
+/**
+ * MVT フィーチャを LineString 群に展開する。
+ * MultiLineString は全 part を個別の LineString にする。
+ */
+export function decodeLayerFeature(
+  feature: MvtFeature,
+  tile: TileCoord
+): LineFeature[] {
+  const geojson = feature.toGeoJSON(tile.x, tile.y, tile.z);
+  return decodeLineGeometry(geojson.geometry, geojson.properties ?? {});
+}
+
 /**
  * MVT フィーチャを GeoJSON Feature 群に展開する（線・面・点）。
  * 各 properties に `optbv_layer` を付与する。
@@ -65,22 +74,25 @@ export function decodeLayerGeoFeature(
   const geometry = geojson.geometry;
 
   if (geometry.type === "Point") {
+    if (!isFiniteLonLat(geometry.coordinates)) return [];
     return [{ type: "Feature", properties: baseProps, geometry }];
   }
 
   if (geometry.type === "MultiPoint") {
-    return geometry.coordinates.map((coordinates, partIndex) => ({
-      type: "Feature" as const,
-      properties: { ...baseProps, _multiPartIndex: partIndex },
-      geometry: { type: "Point" as const, coordinates },
-    }));
+    const points: GeoFeature[] = [];
+    for (const [partIndex, coordinates] of geometry.coordinates.entries()) {
+      if (!isFiniteLonLat(coordinates)) continue;
+      points.push({
+        type: "Feature",
+        properties: { ...baseProps, _multiPartIndex: partIndex },
+        geometry: { type: "Point", coordinates },
+      });
+    }
+    return points;
   }
 
   if (geometry.type === "LineString" || geometry.type === "MultiLineString") {
-    return decodeLayerFeature(feature, tile).map((line) => ({
-      ...line,
-      properties: { ...line.properties, optbv_layer: optbvLayer },
-    }));
+    return decodeLineGeometry(geometry, baseProps);
   }
 
   if (geometry.type === "Polygon") {
@@ -107,16 +119,14 @@ export function decodeLayerGeoFeature(
 }
 
 function pointInsideBbox(coord: Position, bbox: Bbox): boolean {
+  if (!isFiniteLonLat(coord)) return false;
   const [west, south, east, north] = bbox;
   const lon = coord[0]!;
   const lat = coord[1]!;
   return lon >= west && lon <= east && lat >= south && lat <= north;
 }
 
-function clipPointFeatureToBbox(
-  feature: GeoFeature,
-  bbox: Bbox
-): GeoFeature[] {
+function clipPointFeatureToBbox(feature: GeoFeature, bbox: Bbox): GeoFeature[] {
   if (feature.geometry.type !== "Point") return [];
   if (!pointInsideBbox(feature.geometry.coordinates, bbox)) return [];
   return [feature];
@@ -127,7 +137,7 @@ function clipPolygonFeatureToBbox(
   bbox: Bbox
 ): GeoFeature[] {
   if (feature.geometry.type !== "Polygon") return [];
-  return clipPolygonsToBbox(
+  return clipPolygonsToBboxIfNeeded(
     [feature as Feature<Polygon>],
     bbox
   ) as GeoFeature[];
@@ -153,32 +163,41 @@ export function clipGeoFeatureToBbox(
 
 function polygonDedupeKey(feature: GeoFeature): string | null {
   if (feature.geometry.type !== "Polygon") return null;
-  const ring = feature.geometry.coordinates[0];
-  if (!ring?.length) return null;
-  return ring.map((c) => roundCoord(c)).join(";");
+  if (feature.geometry.coordinates.length === 0) return null;
+  return `polygon:${feature.geometry.coordinates
+    .map((ring) => ring.map((coord) => roundCoord(coord)).join(";"))
+    .join("|")}`;
 }
 
-/** 隣接タイル由来の重複を除去する（線は向き無視、面は外環キー）。 */
+function pointDedupeKey(feature: GeoFeature): string | null {
+  if (feature.geometry.type !== "Point") return null;
+  return `point:${roundCoord(feature.geometry.coordinates)}`;
+}
+
+/** 隣接タイル由来の重複を除去する（線は向き無視、面は全環、点は座標）。 */
 export function dedupeGeoFeatures(features: GeoFeature[]): GeoFeature[] {
-  const lineFeatures = features.filter(
-    (f) => f.geometry.type === "LineString"
-  ) as LineFeature[];
-  const nonLines = features.filter((f) => f.geometry.type !== "LineString");
+  const seenLines = new Set<string>();
+  const seen = new Set<string>();
+  const result: GeoFeature[] = [];
 
-  const dedupedLines = dedupeLineFeatures(lineFeatures);
-  const seenPolygons = new Set<string>();
-  const dedupedRest: GeoFeature[] = [];
-
-  for (const feature of nonLines) {
-    const key = polygonDedupeKey(feature);
-    if (key) {
-      if (seenPolygons.has(key)) continue;
-      seenPolygons.add(key);
+  for (const feature of features) {
+    if (feature.geometry.type === "LineString") {
+      const key = lineDedupeKey(feature as LineFeature);
+      if (seenLines.has(key)) continue;
+      seenLines.add(key);
+      result.push(feature);
+      continue;
     }
-    dedupedRest.push(feature);
+
+    const key = polygonDedupeKey(feature) ?? pointDedupeKey(feature);
+    if (key) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    result.push(feature);
   }
 
-  return [...dedupedLines, ...dedupedRest];
+  return result;
 }
 
 /** 複数地物を bbox でクリップし、重複を除去する。 */
@@ -244,7 +263,17 @@ export function clipLineFeaturesToBbox(
 }
 
 function roundCoord(coord: Position, digits = 7): string {
-  return `${coord[0].toFixed(digits)},${coord[1].toFixed(digits)}`;
+  return `${Number(coord[0]).toFixed(digits)},${Number(coord[1]).toFixed(digits)}`;
+}
+
+function lineDedupeKey(feature: LineFeature): string {
+  const coords = feature.geometry.coordinates;
+  const forward = coords.map((coord) => roundCoord(coord)).join(";");
+  const reverse = [...coords]
+    .reverse()
+    .map((coord) => roundCoord(coord))
+    .join(";");
+  return forward < reverse ? forward : reverse;
 }
 
 /** 隣接タイル由来の同一線分を除去する */
@@ -253,13 +282,7 @@ export function dedupeLineFeatures(features: LineFeature[]): LineFeature[] {
   const result: LineFeature[] = [];
 
   for (const feature of features) {
-    const coords = feature.geometry.coordinates;
-    const forward = coords.map((c) => roundCoord(c)).join(";");
-    const reverse = [...coords]
-      .reverse()
-      .map((c) => roundCoord(c))
-      .join(";");
-    const key = forward < reverse ? forward : reverse;
+    const key = lineDedupeKey(feature);
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(feature);

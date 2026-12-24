@@ -18,7 +18,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "test": "tsx --test scripts/test/geodesy.test.ts scripts/test/edge-gap-pairing.test.ts scripts/test/edge-gap-classification.test.ts",
+    "test": "tsx --test scripts/test/*.test.ts",
     "format": "prettier --check .",
     "format:fix": "prettier --write .",
     "build": "npm run build:lib && tsc && vite build",
