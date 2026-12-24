@@ -1,4 +1,9 @@
-import type { Feature, FeatureCollection, LineString, Polygon } from "geojson";
+import type {
+  Feature,
+  FeatureCollection,
+  LineString,
+  Polygon,
+} from "geojson";
 import type { BufferEdgeDiagnostics } from "./buffer-config.js";
 import type { EdgeGapDiagnostics } from "./edge-gap-config.js";
 import type { CoalesceEdgesDiagnostics } from "./coalesce-edges.js";
@@ -185,5 +190,25 @@ export interface FetchLayerFeaturesOptions {
 
 export interface FetchLayerFeaturesResult {
   layers: Record<string, LineFeature[]>;
+  processedTiles: string[];
+}
+
+export type GeoFeature = Feature;
+
+export interface FetchLayerGeoFeaturesOptions {
+  bbox: Bbox;
+  zoom: number;
+  layers: string[];
+  pmtilesUrl?: string;
+  pmtilesResolver?: (url: string) => import("pmtiles").PMTiles;
+  /**
+   * ビュー用クリップ bbox。未指定時は `bbox` と同じ。
+   * 取得は `bbox`（余白込み）、返却はこの矩形でクリップする。
+   */
+  clipToBbox?: Bbox;
+}
+
+export interface FetchLayerGeoFeaturesResult {
+  layers: Record<string, GeoFeature[]>;
   processedTiles: string[];
 }

@@ -5,6 +5,9 @@ import {
   GSI_OPTIMAL_BVMAP_PMTILES,
   type FetchLayerFeaturesOptions,
   type FetchLayerFeaturesResult,
+  type FetchLayerGeoFeaturesOptions,
+  type FetchLayerGeoFeaturesResult,
+  type GeoFeature,
   type LineFeature,
   type TileCoord,
 } from "./types.js";
@@ -53,14 +56,21 @@ function rememberDecodedTile(
 }
 
 import {
+  clipGeoFeatureToBbox,
   clipLineFeatureToBbox,
   decodeLayerFeature,
+  decodeLayerGeoFeature,
+  dedupeGeoFeatures,
   dedupeLineFeatures,
 } from "./tile-feature-processing.js";
 export {
+  clipGeoFeatureToBbox,
+  clipGeoFeaturesToBbox,
   clipLineFeatureToBbox,
   clipLineFeaturesToBbox,
   decodeLayerFeature,
+  decodeLayerGeoFeature,
+  dedupeGeoFeatures,
   dedupeLineFeatures,
 } from "./tile-feature-processing.js";
 async function fetchTileLayers(
@@ -148,7 +158,122 @@ export async function fetchLayerFeatures(
   return { layers: merged, processedTiles };
 }
 
+const decodedGeoTileCache = new Map<string, Record<string, GeoFeature[]>>();
+
+function rememberDecodedGeoTile(
+  key: string,
+  layers: Record<string, GeoFeature[]>
+): void {
+  if (decodedGeoTileCache.has(key)) decodedGeoTileCache.delete(key);
+  decodedGeoTileCache.set(key, layers);
+  while (decodedGeoTileCache.size > DECODED_TILE_CACHE_MAX) {
+    const oldest = decodedGeoTileCache.keys().next().value;
+    if (oldest == null) break;
+    decodedGeoTileCache.delete(oldest);
+  }
+}
+
+function decodedGeoTileCacheKey(
+  pmtilesUrl: string,
+  tile: TileCoord,
+  layerNames: string[]
+): string {
+  return `${pmtilesUrl}|geo|${tile.z}/${tile.x}/${tile.y}|${layerNames.join(",")}`;
+}
+
+async function fetchTileGeoLayers(
+  pmtiles: PMTiles,
+  tile: TileCoord,
+  layerNames: string[],
+  cacheKey: string
+): Promise<Record<string, GeoFeature[]>> {
+  const cached = decodedGeoTileCache.get(cacheKey);
+  if (cached) {
+    rememberDecodedGeoTile(cacheKey, cached);
+    return cached;
+  }
+
+  const result: Record<string, GeoFeature[]> = Object.fromEntries(
+    layerNames.map((name) => [name, []])
+  );
+
+  const response = await pmtiles.getZxy(tile.z, tile.x, tile.y);
+  if (!response?.data) {
+    rememberDecodedGeoTile(cacheKey, result);
+    return result;
+  }
+
+  const vectorTile = new VectorTile(new PbfReader(response.data));
+
+  for (const layerName of layerNames) {
+    const layer = vectorTile.layers[layerName];
+    if (!layer) continue;
+
+    for (let i = 0; i < layer.length; i++) {
+      const features = decodeLayerGeoFeature(layer.feature(i), tile, layerName);
+      result[layerName].push(...features);
+    }
+  }
+
+  rememberDecodedGeoTile(cacheKey, result);
+  return result;
+}
+
+export async function fetchLayerGeoFeatures(
+  options: FetchLayerGeoFeaturesOptions
+): Promise<FetchLayerGeoFeaturesResult> {
+  const {
+    bbox,
+    zoom,
+    layers,
+    pmtilesUrl = GSI_OPTIMAL_BVMAP_PMTILES,
+    pmtilesResolver,
+    clipToBbox,
+  } = options;
+
+  const clipBbox = clipToBbox ?? bbox;
+  const pmtiles = pmtilesResolver
+    ? pmtilesResolver(pmtilesUrl)
+    : getPmtiles(pmtilesUrl);
+  const tiles = bboxToTileCoords(bbox, zoom);
+  const merged: Record<string, GeoFeature[]> = Object.fromEntries(
+    layers.map((name) => [name, []])
+  );
+  const processedTiles: string[] = [];
+
+  const tileResults = await Promise.all(
+    tiles.map(async (tile) => {
+      const cacheKey = decodedGeoTileCacheKey(pmtilesUrl, tile, layers);
+      const tileLayers = await fetchTileGeoLayers(
+        pmtiles,
+        tile,
+        layers,
+        cacheKey
+      );
+      return { tile, tileLayers };
+    })
+  );
+
+  for (const { tile, tileLayers } of tileResults) {
+    processedTiles.push(`${tile.z}/${tile.x}/${tile.y}`);
+
+    for (const layerName of layers) {
+      for (const feature of tileLayers[layerName] ?? []) {
+        const clipped = clipGeoFeatureToBbox(feature, clipBbox);
+        merged[layerName].push(...clipped);
+      }
+    }
+  }
+
+  for (const layerName of layers) {
+    merged[layerName] = dedupeGeoFeatures(merged[layerName] ?? []);
+  }
+
+  return { layers: merged, processedTiles };
+}
+
 /** テスト用: デコードキャッシュを空にする */
 export function clearDecodedTileCache(): void {
   decodedTileCache.clear();
+  decodedGeoTileCache.clear();
 }
