@@ -9,6 +9,7 @@ export default defineConfig(
     ignores: [
       ".bk/**",
       "dist/**",
+      "dist-lib/**",
       "node_modules/**",
       "ios/**",
       "android/**",

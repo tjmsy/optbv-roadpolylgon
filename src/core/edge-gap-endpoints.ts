@@ -407,9 +407,5 @@ export function shouldBridgeKind(
   if (kind === "mid-road") return bridgeMidRoad;
   // overlap は別経路で kind=overlap になり接続しない。
   // dead-end は真の線端同士（タイル境界の見かけ端ではない）なら口を閉じる。
-  return (
-    kind === "self-close" ||
-    kind === "topology" ||
-    kind === "dead-end"
-  );
+  return kind === "self-close" || kind === "topology" || kind === "dead-end";
 }

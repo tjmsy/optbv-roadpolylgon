@@ -11,8 +11,10 @@ const DEFAULT_PROTOCOL = "road-surface";
 const DEFAULT_SOURCE_LAYER = "road-surface";
 const DEFAULT_CACHE_SIZE = 64;
 
-export interface RoadSurfaceProtocolOptions
-  extends Omit<RoadSurfaceOptions, "bbox" | "clipToBbox" | "signal"> {
+export interface RoadSurfaceProtocolOptions extends Omit<
+  RoadSurfaceOptions,
+  "bbox" | "clipToBbox" | "signal"
+> {
   /** Registered URL scheme without `://`. Defaults to `road-surface`. */
   protocol?: string;
   /** MVT source-layer name used by the MapLibre vector source. */
@@ -35,7 +37,41 @@ export interface RoadSurfaceProtocolRegistration {
   unregister(): void;
 }
 
-type ProtocolHost = Pick<typeof import("maplibre-gl"), "addProtocol" | "removeProtocol">;
+type ProtocolHost = Pick<
+  typeof import("maplibre-gl"),
+  "addProtocol" | "removeProtocol"
+>;
+
+/** Let one MapLibre request stop waiting without cancelling shared tile work. */
+function waitForTile(
+  tile: Promise<ArrayBuffer>,
+  signal: AbortSignal
+): Promise<ArrayBuffer> {
+  if (signal.aborted) {
+    return Promise.reject(
+      new DOMException("The operation was aborted", "AbortError")
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException("The operation was aborted", "AbortError"));
+    };
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    signal.addEventListener("abort", onAbort, { once: true });
+    tile.then(
+      (data) => {
+        cleanup();
+        resolve(data);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      }
+    );
+  });
+}
 
 function parseTileUrl(url: string): { z: number; x: number; y: number } {
   const match = /^[a-z][a-z\d+.-]*:\/\/(\d+)\/(\d+)\/(\d+)(?:\?.*)?$/i.exec(
@@ -78,6 +114,9 @@ export function registerRoadSurfaceProtocol(
   if (!/^[a-z][a-z\d+.-]*$/i.test(protocol)) {
     throw new Error(`Invalid protocol name: ${protocol}`);
   }
+  if (!sourceLayer.trim()) {
+    throw new Error("sourceLayer must not be empty");
+  }
   if (!Number.isSafeInteger(cacheSize) || cacheSize < 0) {
     throw new RangeError("cacheSize must be a non-negative integer");
   }
@@ -95,7 +134,7 @@ export function registerRoadSurfaceProtocol(
     if (cached) {
       cache.delete(key);
       cache.set(key, cached);
-      return { data: await cached };
+      return { data: await waitForTile(cached, abortController.signal) };
     }
 
     const tileBbox = tileToBbox(z, x, y);
@@ -105,7 +144,6 @@ export function registerRoadSurfaceProtocol(
         ...generationOptions,
         bbox: workBbox,
         clipToBbox: tileBbox,
-        signal: abortController.signal,
         includeArtifacts: false,
       });
       if (!result.meta.ok) {
@@ -114,7 +152,10 @@ export function registerRoadSurfaceProtocol(
 
       const index = new geojsonvt(result, { maxZoom: z, indexMaxZoom: z });
       const tile = index.getTile(z, x, y) ?? { features: [] };
-      const bytes = vtpbf.fromGeojsonVt({ [sourceLayer]: tile }, { version: 2 });
+      const bytes = vtpbf.fromGeojsonVt(
+        { [sourceLayer]: tile },
+        { version: 2 }
+      );
       return bytes.buffer.slice(
         bytes.byteOffset,
         bytes.byteOffset + bytes.byteLength
@@ -123,6 +164,9 @@ export function registerRoadSurfaceProtocol(
 
     if (cacheSize > 0) {
       cache.set(key, pending);
+      void pending.then(undefined, () => {
+        if (cache.get(key) === pending) cache.delete(key);
+      });
       while (cache.size > cacheSize) {
         const oldest = cache.keys().next().value;
         if (oldest === undefined) break;
@@ -130,12 +174,7 @@ export function registerRoadSurfaceProtocol(
       }
     }
 
-    try {
-      return { data: await pending };
-    } catch (error) {
-      if (cache.get(key) === pending) cache.delete(key);
-      throw error;
-    }
+    return { data: await waitForTile(pending, abortController.signal) };
   };
 
   maplibre.addProtocol(protocol, handler);
@@ -149,4 +188,3 @@ export function registerRoadSurfaceProtocol(
     },
   };
 }
-

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { lineString } from "@turf/helpers";
-import { classifyEdgeGap, centerlineContext } from "../../src/core/edge-gap-classification.js";
+import {
+  classifyEdgeGap,
+  centerlineContext,
+} from "../../src/core/edge-gap-classification.js";
 import { DEFAULT_EDGE_GAP_OPTIONS } from "../../src/core/edge-gap-config.js";
 import { nearestBridgePartner } from "../../src/core/edge-gap-pairing.js";
 import { shouldBridgeKind } from "../../src/core/edge-gap-endpoints.js";
